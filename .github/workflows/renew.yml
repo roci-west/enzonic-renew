@@ -3,7 +3,7 @@ name: Enzonic Auto Renew
 on:
   workflow_dispatch:
   schedule:
-    # 免费档续期 +7 天，按"到期日的前一天是星期几"来定最后一个数字（0=周日 1=周一 ... 6=周六）
+    # 免费档续期 +7 天，每天北京时间 08:00 运行，两个账号并行
     - cron: '0 0 * * *'
 
 jobs:
@@ -13,6 +13,12 @@ jobs:
     permissions:
       actions: write
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # 空串 = 第一组 Secrets（EMAIL/PASSWORD/CLERK_CLIENT）
+        # _2    = 第二组 Secrets（EMAIL_2/PASSWORD_2/CLERK_CLIENT_2）
+        account: ['', '_2']
 
     steps:
       - uses: actions/checkout@v4
@@ -38,9 +44,9 @@ jobs:
 
       - name: 🚀 运行续期脚本
         env:
-          EMAIL: ${{ secrets.EMAIL }}
-          PASSWORD: ${{ secrets.PASSWORD }}
-          CLERK_CLIENT: ${{ secrets.CLERK_CLIENT }}
+          EMAIL: ${{ secrets[format('EMAIL{0}', matrix.account)] }}
+          PASSWORD: ${{ secrets[format('PASSWORD{0}', matrix.account)] }}
+          CLERK_CLIENT: ${{ secrets[format('CLERK_CLIENT{0}', matrix.account)] }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
@@ -50,7 +56,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: debug-${{ github.run_number }}
+          name: debug-${{ matrix.account || '1' }}-${{ github.run_number }}
           path: debug/
           if-no-files-found: ignore
           retention-days: 7
@@ -64,12 +70,21 @@ jobs:
           pkill -f Xvfb || true
           rm -f sing-box sing-box-config.json sing-box.log
 
+  cleanup:
+    needs: renew
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
       - name: 🧹 清理旧的工作流运行记录
-        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          runs=$(gh run list --workflow="${{ github.workflow }}" --limit=100 --json databaseId --jq '.[].databaseId')
+          runs=$(gh run list --workflow="Enzonic Auto Renew" --limit=100 --json databaseId --jq '.[].databaseId')
           count=0
           for run_id in $runs; do
             count=$((count + 1))
