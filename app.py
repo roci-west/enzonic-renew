@@ -31,6 +31,9 @@ DEBUG_DIR    = os.environ.get("DEBUG_DIR") or "debug"
 
 BJ_TZ = datetime.timezone(datetime.timedelta(hours=8))
 
+# 通知里分隔线的长度
+SEP = "-" * 52
+
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36")
 
@@ -107,12 +110,41 @@ def send_telegram(message):
         log(f"❌ Telegram 发送失败: {exc}")
 
 
-def report(title, blocks):
-    lines = ["🎰 <b>Enzonic 续期报告</b>", f"📧 账号: <code>{mask_email(EMAIL)}</code>", ""]
-    lines.extend(blocks)
-    lines.append("")
-    lines.append(f"⏱ 执行时间: {now_bj().strftime('%Y-%m-%d %H:%M:%S')}")
-    text = "\n".join(lines)
+def run_url():
+    repo = os.environ.get("GITHUB_REPOSITORY") or ""
+    run_id = os.environ.get("GITHUB_RUN_ID") or ""
+    if repo and run_id:
+        return f"https://github.com/{repo}/actions/runs/{run_id}"
+    return ""
+
+
+def build_message(infos, override_status=None):
+    kinds = {i.get("kind") for i in infos}
+    if override_status:
+        status = override_status
+    elif "failed" in kinds:
+        status = "❌ 续期失败"
+    elif "renewed" in kinds:
+        status = "✅ 续期成功"
+    elif kinds == {"exempt"}:
+        status = "🎁 免签到，无需续期"
+    else:
+        status = "⏳ 未到续期时间"
+
+    lines = ["🌵 Enzonic 续期通知", SEP, "", status, f"📮{EMAIL}"]
+    for info in infos:
+        lines.append(f"🖥 服务器: {info.get('name')} ({info.get('ident')})")
+        lines.append(f"📝 详情: {info.get('detail')}")
+    lines.append(f"🕐 执行时间: {now_bj().strftime('%Y-%m-%d %H:%M:%S')}")
+    url = run_url()
+    if url:
+        lines.append(f"🔗 日志: {url}")
+    lines += ["", SEP, "🐬Enzonic Host Auto Keep Alive~"]
+    return "\n".join(lines)
+
+
+def report(infos, status=None):
+    text = build_message(infos, status)
     log("---------- 报告 ----------")
     log(text)
     log("--------------------------")
@@ -730,12 +762,12 @@ def renew_one(panel, server):
     uuid = server.get("uuid")
     name = server.get("name") or server.get("identifier") or uuid
     ident = server.get("identifier") or (uuid or "")[:8]
-    lines = [f"🖥 <b>{name}</b> <code>{ident}</code>"]
+    info = {"name": name, "ident": ident, "kind": "skipped", "detail": ""}
 
     status = panel.bot_status(uuid)
     if status is None:
-        lines.append("ℹ️ 状态: 非免费应用，跳过")
-        return lines, False
+        info["detail"] = "非免费应用，跳过"
+        return info, False
 
     renewal = status.get("renewal") or {}
     state = renewal.get("state")
@@ -743,16 +775,18 @@ def renew_one(panel, server):
 
     if state == "exempt":
         log(f"♾ {name}: 免签，无需续期")
-        lines.append("♾ 状态: 免签（Always On），无需续期")
-        lines.append(f"⏱ 到期时间: {fmt_dt(before)}")
-        return lines, False
+        info.update(kind="exempt", detail="该服务器为免签到状态，无需续期")
+        return info, False
 
     if not renewal.get("can_renew"):
         log(f"⏳ {name}: 冷却中，下次 {fmt_dt(renewal.get('next_renew_at'))}")
-        lines.append("⏳ 状态: 冷却中，未到续期时间")
-        lines.append(f"⏱ 到期时间: {fmt_dt(before)}")
-        lines.append(f"🔁 下次可续期: {fmt_dt(renewal.get('next_renew_at'))}")
-        return lines, False
+        detail = f"到期 {fmt_dt(before)}"
+        left = renewal.get("seconds_left")
+        if left is not None:
+            detail += f"（剩余 {fmt_left(left)}）"
+        detail += f"，下次可续期 {fmt_dt(renewal.get('next_renew_at'))}"
+        info.update(kind="skipped", detail=detail)
+        return info, False
 
     token = renewal.get("renew_token")
     if not token:
@@ -765,8 +799,8 @@ def renew_one(panel, server):
                 break
     if not token:
         log(f"❌ {name}: 未拿到 renew_token")
-        lines.append("❌ 状态: 可续期但未拿到 renew_token")
-        return lines, True
+        info.update(kind="failed", detail="可续期但未拿到 renew_token")
+        return info, True
 
     dwell = int(renewal.get("min_dwell_seconds") or 3) + 2
     log(f"⏳ {name}: 等待 {dwell}s 后提交续期")
@@ -777,15 +811,14 @@ def renew_one(panel, server):
     except PanelError as exc:
         reason = exc.payload.get("reason")
         if reason == "cooldown":
-            lines.append("⏳ 状态: 冷却中（服务端判定）")
-            lines.append(f"⏱ 到期时间: {fmt_dt(before)}")
-            lines.append(f"🔁 下次可续期: {fmt_dt(exc.payload.get('next_renew_at'))}")
-            return lines, False
+            detail = f"到期 {fmt_dt(before)}，下次可续期 {fmt_dt(exc.payload.get('next_renew_at'))}"
+            info.update(kind="skipped", detail=detail)
+            return info, False
         if reason == "api_key_not_allowed":
-            lines.append("❌ 状态: 该会话不允许 API 续期，请用浏览器登录")
-            return lines, True
-        lines.append(f"❌ 状态: 续期失败 - {exc}")
-        return lines, True
+            info.update(kind="failed", detail="该会话不允许 API 续期，请用浏览器登录")
+            return info, True
+        info.update(kind="failed", detail=f"续期失败 - {exc}")
+        return info, True
 
     after = result.get("expires_at")
     next_at = result.get("next_renew_at")
@@ -799,16 +832,11 @@ def renew_one(panel, server):
         left = None
 
     log(f"✅ {name}: 续期成功 {fmt_dt(before)} → {fmt_dt(after)}")
-    if result.get("start"):
-        lines.append("✅ 状态: 已恢复并续期成功")
-    else:
-        lines.append("✅ 状态: 续期成功")
-    lines.append(f"⏱ 续期前到期: {fmt_dt(before)}")
-    lines.append(f"⏱ 续期后到期: {fmt_dt(after)}")
+    detail = f"已延长 7 天，到期 {fmt_dt(after)}"
     if left is not None:
-        lines.append(f"⏳ 剩余: {fmt_left(left)}")
-    lines.append(f"🔁 下次可续期: {fmt_dt(next_at)}")
-    return lines, False
+        detail += f"（剩余 {fmt_left(left)}）"
+    info.update(kind="renewed", detail=detail)
+    return info, False
 
 
 def main():
@@ -854,7 +882,7 @@ def main():
 
     if not logged_in:
         log("❌ 登录失败")
-        report("登录失败", ["❌ 状态: 登录失败，请检查账号密码"])
+        report([{"name": "-", "ident": "-", "kind": "failed", "detail": "登录失败，请检查账号密码"}], "❌ 续期失败")
         sys.exit(1)
 
     log("✅ 已登录 Enzonic 面板")
@@ -863,7 +891,7 @@ def main():
         servers = panel.servers()
     except Exception as exc:
         log(f"❌ 获取服务器列表失败: {exc}")
-        report("获取服务器失败", [f"❌ 状态: {exc}"])
+        report([{"name": "-", "ident": "-", "kind": "failed", "detail": f"获取服务器列表失败: {exc}"}], "❌ 续期失败")
         sys.exit(1)
 
     targets = []
@@ -876,20 +904,25 @@ def main():
     log(f"🔎 共 {len(servers)} 台服务器，其中 {len(targets)} 台需要续期检查")
 
     if not targets:
-        report("无续期目标", ["ℹ️ 状态: 未找到可续期的免费应用"])
+        report([{"name": "-", "ident": "-", "kind": "skipped", "detail": "未找到可续期的免费应用"}], "⏳ 未到续期时间")
         return
 
-    blocks, failed = [], False
+    infos, failed = [], False
     for server in targets:
         try:
-            lines, is_fail = renew_one(panel, server)
+            info, is_fail = renew_one(panel, server)
         except Exception as exc:
             name = server.get("name") or server.get("uuid")
-            lines, is_fail = [f"🖥 <b>{name}</b>", f"❌ 状态: 处理异常 - {type(exc).__name__}: {str(exc)[:150]}"], True
-        blocks.append("\n".join(lines))
+            info, is_fail = {
+                "name": name,
+                "ident": server.get("identifier") or "",
+                "kind": "failed",
+                "detail": f"{type(exc).__name__}: {str(exc)[:150]}",
+            }, True
+        infos.append(info)
         failed = failed or is_fail
 
-    report("续期结果", blocks)
+    report(infos)
     log("🏁 脚本执行完毕")
     if failed:
         sys.exit(1)
