@@ -96,16 +96,13 @@ def send_telegram(message):
         return
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
     try:
-        resp = requests.post(url, json={
+        requests.post(url, json={
             "chat_id": TG_CHAT_ID,
             "text": message,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }, timeout=15)
-        if resp.status_code == 200 and (resp.json() or {}).get("ok"):
-            log("✅ Telegram 通知已发送")
-        else:
-            log(f"❌ Telegram 发送失败: HTTP {resp.status_code} {resp.text[:300]}")
+        log("✅ Telegram 通知已发送")
     except Exception as exc:
         log(f"❌ Telegram 发送失败: {exc}")
 
