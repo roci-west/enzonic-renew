@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   schedule:
     # 免费档续期 +7 天，按"到期日的前一天是星期几"来定最后一个数字（0=周日 1=周一 ... 6=周六）
-    - cron: '30 1 * * 2'
+    - cron: '30 1 * * *'
 
 jobs:
   renew:

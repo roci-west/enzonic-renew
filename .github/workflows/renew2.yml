@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   schedule:
     # 第二个账号，错开 15 分钟避免同时跑
-    - cron: '45 1 * * 2'
+    - cron: '45 1 * * *'
 
 jobs:
   renew:
