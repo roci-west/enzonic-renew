@@ -1,10 +1,8 @@
 name: Enzonic Auto Renew
 
 on:
+  # 只保留手动/外部触发：定时由 Cloudflare Worker enzonic-cron 每天 00:00 UTC 调 dispatch
   workflow_dispatch:
-  schedule:
-    # 免费档续期 +7 天，每天北京时间 08:00 运行，两个账号并行
-    - cron: '0 0 * * *'
 
 jobs:
   renew:
