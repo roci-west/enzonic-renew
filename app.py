@@ -255,7 +255,9 @@ def fetch_clerk_code(since_ts, timeout=180):
                 combined = f"{subject}\n{body}"
                 if not re.search(r"clerk|enzonic|验证码|verification|verify|code", combined, re.I):
                     continue
-                m = re.search(r"\b(\d{6})\b", combined)
+                m = (re.search(r"(\d{6})\s*(?:is your verification code|为您的验证码|是您的验证码)", combined, re.I)
+                     or re.search(r"(?:verification code|验证码)[^\d]{0,30}(\d{6})", combined, re.I)
+                     or re.search(r"\b(\d{6})\b", combined))
                 if not m:
                     continue
                 try:
