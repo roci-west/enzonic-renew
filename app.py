@@ -179,9 +179,10 @@ def update_github_secret(name, value):
             log(f"⚠️ 获取 GitHub 公钥失败 HTTP {resp.status_code}")
             return False
         info = resp.json()
-        from nacl import encoding, public
-        pub = public.PublicKey(info["key"].encode(), encoding.Base64Encoder())
-        sealed = public.SealedBox(pub).encrypt(value.encode("utf-8")).decode("ascii")
+        import base64
+        from nacl import public
+        pub = public.PublicKey(base64.b64decode(info["key"]))
+        sealed = base64.b64encode(public.SealedBox(pub).encrypt(value.encode("utf-8"))).decode("ascii")
         resp = requests.put(
             f"https://api.github.com/repos/{repo}/actions/secrets/{name}",
             headers=headers,
