@@ -413,10 +413,12 @@ class Panel:
         attempt = data.get("response") or {}
         status = attempt.get("status")
         sid = attempt.get("created_session_id")
+        trust_resolved = False
         if resp.status_code < 400 and status == "needs_client_trust":
             sid = self._resolve_client_trust(clerk, attempt)
             if sid:
                 status = "complete"
+                trust_resolved = True
         if resp.status_code >= 400 or status != "complete" or not sid:
             detail = attempt.get("status") or data.get("errors") or data.get("message") or ""
             log(f"❌ Clerk 校验失败 (HTTP {resp.status_code}, status={status}): {str(detail)[:160]}")
@@ -438,7 +440,20 @@ class Panel:
         token = self._clerk_token(clerk, sid)
         if not token:
             return False
-        return self._clerk_exchange(sid, user, token)
+        ok = self._clerk_exchange(sid, user, token)
+        if ok:
+            new_cookie = ""
+            try:
+                new_cookie = clerk.cookies.get("__client", domain="clerk.enzonic.com") or clerk.cookies.get("__client") or ""
+            except Exception:
+                new_cookie = ""
+            secret_name = f"CLERK_CLIENT{ACCOUNT_SUFFIX}"
+            if new_cookie and new_cookie != CLERK_CLIENT:
+                log(f"🔐 已签发新的 __client 凭证 ({len(new_cookie)} 字符)，回写 {secret_name}")
+                update_github_secret(secret_name, new_cookie)
+            elif not new_cookie:
+                log("⚠️ 未从会话中取到新的 __client 凭证")
+        return ok
 
     def _resolve_client_trust(self, clerk, attempt):
         sia_id = attempt.get("id")
@@ -478,18 +493,6 @@ class Panel:
             log(f"❌ 验证码校验失败 (HTTP {resp.status_code}, status={result.get('status')}): {str(detail)[:160]}")
             return ""
         log("✅ 设备信任验证通过")
-
-        new_cookie = ""
-        try:
-            new_cookie = clerk.cookies.get("__client", domain="clerk.enzonic.com") or clerk.cookies.get("__client") or ""
-        except Exception:
-            new_cookie = ""
-        if new_cookie:
-            secret_name = f"CLERK_CLIENT{ACCOUNT_SUFFIX}"
-            log(f"🔐 已签发新的 __client 凭证 ({len(new_cookie)} 字符)，回写 {secret_name}")
-            update_github_secret(secret_name, new_cookie)
-        else:
-            log("⚠️ 未从会话中取到新的 __client 凭证")
 
         sid = result.get("created_session_id")
         if not sid:
