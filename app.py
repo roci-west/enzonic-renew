@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, sys, json, time, random, ctypes, secrets, subprocess, datetime, urllib.parse
+import os, re, sys, json, time, random, ctypes, secrets, subprocess, datetime, urllib.parse, imaplib
+import email as mail_lib
+from email.header import decode_header
+from email.utils import parsedate_to_datetime
 import requests
 
 for _stream in (sys.stdout, sys.stderr):
@@ -21,6 +24,9 @@ PASSWORD      = os.environ.get("PASSWORD") or ""        # 登录密码必填
 TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
 TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token
 CLERK_CLIENT  = os.environ.get("CLERK_CLIENT") or ""    # Clerk __client cookie，可选；配置后免密码免验证码
+GMAIL_APP_PASS = os.environ.get("GMAIL_APP_PASS") or "" # Gmail 应用专用密码，用于自动读取 Clerk 邮箱验证码
+SECRETS_PAT   = os.environ.get("SECRETS_PAT") or ""     # 细粒度 PAT（Secrets 读写），用于自动回写新的 CLERK_CLIENT
+ACCOUNT_SUFFIX = os.environ.get("ACCOUNT_SUFFIX") or "" # 矩阵后缀：空串或 _2，决定回写哪个 Secret
 
 IS_PROXY     = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
@@ -155,6 +161,119 @@ def current_ip():
     proxies = {"http": PROXY_SERVER, "https": PROXY_SERVER} if IS_PROXY else None
     resp = requests.get("https://api.ipify.org", timeout=15, proxies=proxies)
     return resp.text.strip()
+
+
+def update_github_secret(name, value):
+    if not SECRETS_PAT:
+        log("⚠️ 未配置 SECRETS_PAT，跳过回写 Secret")
+        return False
+    repo = os.environ.get("GITHUB_REPOSITORY") or "roci-west/enzonic-renew"
+    headers = {
+        "Authorization": f"Bearer {SECRETS_PAT}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    try:
+        resp = requests.get(f"https://api.github.com/repos/{repo}/actions/secrets/public-key", headers=headers, timeout=20)
+        if resp.status_code != 200:
+            log(f"⚠️ 获取 GitHub 公钥失败 HTTP {resp.status_code}")
+            return False
+        info = resp.json()
+        from nacl import encoding, public
+        pub = public.PublicKey(info["key"].encode(), encoding.Base64Encoder())
+        sealed = public.SealedBox(pub).encrypt(value.encode("utf-8")).decode("ascii")
+        resp = requests.put(
+            f"https://api.github.com/repos/{repo}/actions/secrets/{name}",
+            headers=headers,
+            json={"encrypted_value": sealed, "key_id": info["key_id"]},
+            timeout=20,
+        )
+        if resp.status_code in (200, 201, 204):
+            log(f"✅ 已更新 Secret {name}")
+            return True
+        log(f"⚠️ 更新 Secret {name} 失败 HTTP {resp.status_code}: {resp.text[:160]}")
+        return False
+    except Exception as exc:
+        log(f"⚠️ 更新 Secret {name} 异常: {exc}")
+        return False
+
+
+def _mail_text(msg):
+    parts = []
+    for part in msg.walk():
+        if part.get_content_maintype() == "multipart":
+            continue
+        payload = part.get_payload(decode=True)
+        if payload is None:
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        try:
+            parts.append(payload.decode(charset, errors="replace"))
+        except Exception:
+            parts.append(payload.decode("utf-8", errors="replace"))
+    return "\n".join(parts)
+
+
+def _mail_header(msg, name):
+    raw = msg.get(name) or ""
+    try:
+        out = ""
+        for chunk, enc in decode_header(raw):
+            out += chunk.decode(enc or "utf-8", errors="replace") if isinstance(chunk, bytes) else chunk
+        return out
+    except Exception:
+        return str(raw)
+
+
+def fetch_clerk_code(since_ts, timeout=180):
+    if not GMAIL_APP_PASS:
+        log("❌ 未配置 GMAIL_APP_PASS，无法自动读取邮箱验证码")
+        return ""
+    deadline = time.time() + timeout
+    last_err = ""
+    while time.time() < deadline:
+        try:
+            box = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=30)
+            box.login(EMAIL, GMAIL_APP_PASS)
+            box.select("INBOX", readonly=True)
+            typ, data = box.search(None, "(UNSEEN)")
+            ids = (data[0] or b"").split() if typ == "OK" else []
+            for mid in reversed(ids[-15:]):
+                typ, raw = box.fetch(mid, "(BODY.PEEK[])")
+                if typ != "OK" or not raw or not isinstance(raw[0], tuple):
+                    continue
+                msg = mail_lib.message_from_bytes(raw[0][1])
+                try:
+                    sent = parsedate_to_datetime(msg.get("Date")).timestamp()
+                except Exception:
+                    sent = 0
+                if sent and sent < since_ts - 120:
+                    continue
+                subject = _mail_header(msg, "Subject")
+                sender = _mail_header(msg, "From")
+                body = _mail_text(msg)
+                combined = f"{subject}\n{body}"
+                if not re.search(r"clerk|enzonic|验证码|verification|verify|code", combined, re.I):
+                    continue
+                m = re.search(r"\b(\d{6})\b", combined)
+                if not m:
+                    continue
+                try:
+                    box.logout()
+                except Exception:
+                    pass
+                log(f"📧 收到验证码邮件: from={sender[:60]} subject={subject[:60]}")
+                return m.group(1)
+            try:
+                box.logout()
+            except Exception:
+                pass
+            last_err = "未找到新验证码邮件"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        time.sleep(5)
+    log(f"❌ 获取邮箱验证码超时: {last_err}")
+    return ""
 
 
 class PanelError(Exception):
@@ -292,6 +411,10 @@ class Panel:
         attempt = data.get("response") or {}
         status = attempt.get("status")
         sid = attempt.get("created_session_id")
+        if resp.status_code < 400 and status == "needs_client_trust":
+            sid = self._resolve_client_trust(clerk, attempt)
+            if sid:
+                status = "complete"
         if resp.status_code >= 400 or status != "complete" or not sid:
             detail = attempt.get("status") or data.get("errors") or data.get("message") or ""
             log(f"❌ Clerk 校验失败 (HTTP {resp.status_code}, status={status}): {str(detail)[:160]}")
@@ -314,6 +437,68 @@ class Panel:
         if not token:
             return False
         return self._clerk_exchange(sid, user, token)
+
+    def _resolve_client_trust(self, clerk, attempt):
+        sia_id = attempt.get("id")
+        if not sia_id:
+            log("❌ 登录尝试缺少 id，无法继续设备信任验证")
+            return ""
+        sent_at = time.time()
+        try:
+            resp = clerk.post(
+                f"{CLERK_URL}/v1/client/sign_ins/{sia_id}/prepare_second_factor?{CLERK_QS}",
+                data={"strategy": "email_code"},
+            )
+        except Exception as exc:
+            log(f"❌ 请求发送验证码异常: {exc}")
+            return ""
+        if resp.status_code >= 400:
+            log(f"❌ 请求发送验证码失败 HTTP {resp.status_code}: {resp.text[:160]}")
+            return ""
+        log(f"📧 已请求发送验证码到 {mask_email(EMAIL)}，等待邮件...")
+
+        code = fetch_clerk_code(sent_at)
+        if not code:
+            return ""
+
+        try:
+            resp = clerk.post(
+                f"{CLERK_URL}/v1/client/sign_ins/{sia_id}/attempt_second_factor?{CLERK_QS}",
+                data={"strategy": "email_code", "code": code},
+            )
+            data = resp.json()
+        except Exception as exc:
+            log(f"❌ 提交验证码异常: {exc}")
+            return ""
+        result = data.get("response") or {}
+        if resp.status_code >= 400 or result.get("status") != "complete":
+            detail = result.get("status") or data.get("errors") or data.get("message") or ""
+            log(f"❌ 验证码校验失败 (HTTP {resp.status_code}, status={result.get('status')}): {str(detail)[:160]}")
+            return ""
+        log("✅ 设备信任验证通过")
+
+        new_cookie = ""
+        try:
+            new_cookie = clerk.cookies.get("__client", domain="clerk.enzonic.com") or clerk.cookies.get("__client") or ""
+        except Exception:
+            new_cookie = ""
+        if new_cookie:
+            secret_name = f"CLERK_CLIENT{ACCOUNT_SUFFIX}"
+            log(f"🔐 已签发新的 __client 凭证 ({len(new_cookie)} 字符)，回写 {secret_name}")
+            update_github_secret(secret_name, new_cookie)
+        else:
+            log("⚠️ 未从会话中取到新的 __client 凭证")
+
+        sid = result.get("created_session_id")
+        if not sid:
+            client = result.get("client") or {}
+            sessions = [item for item in (client.get("sessions") or []) if item.get("status") == "active"]
+            if sessions:
+                sid = max(sessions, key=lambda x: x.get("last_active_at") or 0).get("id") or ""
+        if not sid:
+            log("❌ 设备信任通过但未获得会话 id")
+            return ""
+        return sid
 
     def _clerk_session(self):
         clerk = requests.Session()

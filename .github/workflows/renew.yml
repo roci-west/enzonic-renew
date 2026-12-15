@@ -30,7 +30,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
-          pip install requests seleniumbase
+          pip install requests seleniumbase pynacl
           seleniumbase install chromedriver
 
       - name: ⚙ 设置代理 (sing-box)
@@ -45,6 +45,9 @@ jobs:
           EMAIL: ${{ secrets[format('EMAIL{0}', matrix.account)] }}
           PASSWORD: ${{ secrets[format('PASSWORD{0}', matrix.account)] }}
           CLERK_CLIENT: ${{ secrets[format('CLERK_CLIENT{0}', matrix.account)] }}
+          GMAIL_APP_PASS: ${{ secrets[format('GMAIL_APP_PASS{0}', matrix.account)] }}
+          SECRETS_PAT: ${{ secrets.SECRETS_PAT }}
+          ACCOUNT_SUFFIX: ${{ matrix.account }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
